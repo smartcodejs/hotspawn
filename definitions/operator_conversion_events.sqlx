@@ -1,0 +1,1828 @@
+config {
+  type: "operations",
+  schema: "affiliate_reporting",
+  name: "operator_conversion_events",
+  hasOutput: true,
+  description: "Thunderpick operator conversion events (operator_click, lander_visit, registration, ftd) with session reconciliation. Stateful MERGE: keeps earlier reconciliation and refreshes the previous 3 days + today (click lookback +7 days). Moved unchanged into Dataform 2 Dec 2026 (TICKET-016) from the manual script last run 27/30 Nov 2026; only table names replaced with self()/ref()."
+}
+
+-- ============================================================
+-- HOTSPAWN / THUNDERPICK
+-- OPERATOR CONVERSION EVENTS
+-- SAFE INCREMENTAL REFRESH + HISTORICAL VALIDATION
+--
+-- Destination:
+-- hotspawn-440312.affiliate_reporting.operator_conversion_events
+--
+-- Processing location: EU
+-- Refresh: previous 3 calendar days + today
+-- Click lookback: 7 additional days
+--
+-- Preserves previous session reconciliation.
+-- Includes source postbacks without AFP.
+-- No production table replacement or schema changes.
+-- Suitable for manual execution and daily scheduling.
+-- ============================================================
+
+DECLARE refresh_start DATE DEFAULT
+  DATE_SUB(CURRENT_DATE('Europe/Bratislava'), INTERVAL 3 DAY);
+
+DECLARE scan_start DATE DEFAULT
+  DATE_SUB(refresh_start, INTERVAL 7 DAY);
+
+DECLARE current_day DATE DEFAULT
+  CURRENT_DATE('Europe/Bratislava');
+
+
+-- ============================================================
+-- 1. PROTECT EXISTING HISTORICAL RESULTS
+-- ============================================================
+
+CREATE TEMP TABLE baseline AS
+SELECT
+  COUNTIF(event_type = 'registration')
+    AS registration_count,
+
+  COUNTIF(
+    event_type = 'registration'
+    AND session_id IS NOT NULL
+  ) AS linked_registrations,
+
+  COUNTIF(
+    event_type = 'registration'
+    AND is_time_inferred = 1
+  ) AS inferred_registrations,
+
+  COUNTIF(event_type = 'ftd') AS ftd_count
+
+FROM
+  ${self()}
+
+WHERE LOWER(TRIM(operator)) = 'thunderpick';
+
+
+-- ============================================================
+-- 2. SOURCE THUNDERPICK POSTBACKS
+-- INCLUDING MISSING AFP
+-- ============================================================
+
+CREATE TEMP TABLE source_conversions AS
+
+WITH source_rows AS (
+  SELECT
+    received_at AS event_ts,
+
+    DATE(
+      received_at,
+      'Europe/Bratislava'
+    ) AS date,
+
+    LOWER(TRIM(event_type)) AS event_type,
+
+    NULLIF(
+      TRIM(thunderpick_user_id),
+      ''
+    ) AS operator_uid,
+
+    NULLIF(
+      NULLIF(TRIM(afp), ''),
+      '[afp]'
+    ) AS afp,
+
+    tracking_code,
+    event_id,
+    transaction_sum_raw
+
+  FROM
+    ${ref("thunderpick_postbacks_deduplicated")}
+
+  WHERE DATE(received_at, 'Europe/Bratislava')
+    BETWEEN refresh_start AND current_day
+
+    AND LOWER(TRIM(event_type)) IN (
+      'registration',
+      'ftd'
+    )
+)
+
+SELECT
+  *,
+
+  TO_HEX(SHA256(TO_JSON_STRING(STRUCT(
+    event_type,
+    operator_uid,
+    event_ts,
+    event_id
+  )))) AS source_key
+
+FROM source_rows
+
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY
+    event_type,
+
+    COALESCE(
+      NULLIF(event_id, ''),
+
+      TO_JSON_STRING(STRUCT(
+        operator_uid,
+        event_ts,
+        afp
+      ))
+    )
+
+  ORDER BY event_ts DESC
+) = 1;
+
+
+-- ============================================================
+-- 3. GA4 OPERATOR CLICKS AND OBSERVED LANDERS
+-- ============================================================
+
+CREATE TEMP TABLE ga4_stages AS
+
+WITH raw AS (
+  SELECT
+    _TABLE_SUFFIX AS suffix,
+
+    TIMESTAMP_MICROS(
+      event_timestamp
+    ) AS event_ts,
+
+    event_name,
+
+    user_pseudo_id AS native_uid,
+
+    CAST((
+      SELECT ep.value.int_value
+      FROM UNNEST(event_params) ep
+      WHERE ep.key = 'ga_session_id'
+      LIMIT 1
+    ) AS STRING) AS native_ga_sid,
+
+    (
+      SELECT ep.value.string_value
+      FROM UNNEST(event_params) ep
+      WHERE ep.key = 'page_location'
+      LIMIT 1
+    ) AS page_url,
+
+    (
+      SELECT ep.value.string_value
+      FROM UNNEST(event_params) ep
+      WHERE ep.key = 'destination_url'
+      LIMIT 1
+    ) AS dest,
+
+    (
+      SELECT COALESCE(
+        ep.value.string_value,
+        CAST(ep.value.int_value AS STRING)
+      )
+      FROM UNNEST(event_params) ep
+      WHERE ep.key = 'afp'
+      LIMIT 1
+    ) AS event_afp,
+
+    COALESCE(
+      (
+        SELECT ep.value.string_value
+        FROM UNNEST(event_params) ep
+        WHERE ep.key = 'hs_ga4_pseudo_id'
+        LIMIT 1
+      ),
+      (
+        SELECT ep.value.string_value
+        FROM UNNEST(event_params) ep
+        WHERE ep.key = 'hotspawn_user_pseudo_id'
+        LIMIT 1
+      )
+    ) AS hs_uid,
+
+    (
+      SELECT COALESCE(
+        ep.value.string_value,
+        CAST(ep.value.int_value AS STRING)
+      )
+      FROM UNNEST(event_params) ep
+      WHERE ep.key = 'hs_ga4_session_id'
+      LIMIT 1
+    ) AS hs_sid
+
+  FROM
+    `hotspawn-440312.analytics_457395054.events_*`
+
+  WHERE (
+    _TABLE_SUFFIX BETWEEN
+      FORMAT_DATE('%Y%m%d', scan_start)
+      AND FORMAT_DATE('%Y%m%d', current_day)
+
+    OR
+
+    _TABLE_SUFFIX BETWEEN
+      CONCAT(
+        'intraday_',
+        FORMAT_DATE('%Y%m%d', scan_start)
+      )
+      AND CONCAT(
+        'intraday_',
+        FORMAT_DATE('%Y%m%d', current_day)
+      )
+  )
+
+  AND event_name IN (
+    'operator_click',
+    'thunderpick_operator_click',
+    'page_view'
+  )
+),
+
+normalized AS (
+  SELECT
+    *,
+
+    COALESCE(
+      NULLIF(
+        NULLIF(TRIM(event_afp), ''),
+        '[afp]'
+      ),
+
+      REGEXP_EXTRACT(
+        page_url,
+        r'(?i)[?&]afp=([^&#]+)'
+      ),
+
+      REGEXP_EXTRACT(
+        dest,
+        r'(?i)[?&]afp=([^&#]+)'
+      ),
+
+      REGEXP_EXTRACT(
+        dest,
+        r'(?i)[?&]cxd=[^&#]*_(hs-vt-[^&#]+)'
+      )
+    ) AS afp,
+
+    COALESCE(
+      NULLIF(hs_uid, ''),
+
+      REGEXP_EXTRACT(
+        page_url,
+        r'(?i)[?&]hs_ga4_pseudo_id=([^&#]+)'
+      ),
+
+      REGEXP_EXTRACT(
+        dest,
+        r'(?i)[?&]hs_ga4_pseudo_id=([^&#]+)'
+      )
+    ) AS original_uid,
+
+    COALESCE(
+      NULLIF(hs_sid, ''),
+
+      REGEXP_EXTRACT(
+        page_url,
+        r'(?i)[?&]hs_ga4_session_id=([0-9]+)'
+      ),
+
+      REGEXP_EXTRACT(
+        dest,
+        r'(?i)[?&]hs_ga4_session_id=([0-9]+)'
+      )
+    ) AS original_ga_sid
+
+  FROM raw
+),
+
+stages AS (
+  SELECT
+    event_ts,
+    afp,
+
+    IF(
+      original_uid IS NOT NULL
+      AND original_ga_sid IS NOT NULL,
+
+      original_uid,
+      native_uid
+    ) AS uid,
+
+    CASE
+      WHEN original_uid IS NOT NULL
+        AND original_ga_sid IS NOT NULL
+
+      THEN CONCAT(
+        original_uid,
+        '-',
+        original_ga_sid
+      )
+
+      WHEN native_uid IS NOT NULL
+        AND native_ga_sid IS NOT NULL
+
+      THEN CONCAT(
+        native_uid,
+        '-',
+        native_ga_sid
+      )
+    END AS sid,
+
+    CASE
+      WHEN event_name IN (
+        'operator_click',
+        'thunderpick_operator_click'
+      )
+      THEN 'operator_click'
+
+      WHEN event_name = 'page_view'
+        AND (
+          LOWER(NET.HOST(page_url)) =
+            'hotspawn-world-championship-thunderpick.io'
+
+          OR REGEXP_CONTAINS(
+            LOWER(COALESCE(page_url, '')),
+            r'hotspawn-partners\.com/thunderpick-'
+          )
+        )
+      THEN 'lander_visit'
+    END AS event_type,
+
+    event_name,
+    dest,
+    page_url
+
+  FROM normalized
+)
+
+SELECT
+  event_ts,
+  event_type,
+  uid,
+  sid,
+  afp
+
+FROM stages
+
+WHERE event_type IS NOT NULL
+  AND sid IS NOT NULL
+  AND uid IS NOT NULL
+
+  AND (
+    event_type = 'lander_visit'
+
+    OR event_name = 'thunderpick_operator_click'
+
+    OR (
+      event_type = 'operator_click'
+      AND (
+        STARTS_WITH(
+          COALESCE(afp, ''),
+          'hs-vt-'
+        )
+
+        OR REGEXP_CONTAINS(
+          LOWER(COALESCE(dest, '')),
+          r'thunderpick'
+        )
+
+        OR REGEXP_CONTAINS(
+          LOWER(COALESCE(page_url, '')),
+          r'thunderpick'
+        )
+      )
+    )
+  )
+
+  AND NOT STARTS_WITH(
+    COALESCE(afp, ''),
+    'hs-vt-cloudrun-test-'
+  )
+
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY
+    event_ts,
+    event_type,
+    uid,
+    sid,
+    COALESCE(afp, '')
+
+  ORDER BY event_ts
+) = 1;
+
+
+-- ============================================================
+-- 4. CLICK EVIDENCE
+-- NEW GA4 + EXISTING PRODUCTION CLICKS
+-- ============================================================
+
+CREATE TEMP TABLE click_evidence AS
+
+SELECT DISTINCT
+  event_ts AS click_ts,
+  uid,
+  sid,
+  afp
+
+FROM ga4_stages
+WHERE event_type = 'operator_click'
+
+UNION DISTINCT
+
+SELECT
+  event_timestamp AS click_ts,
+  user_pseudo_id AS uid,
+  session_id AS sid,
+
+  NULLIF(
+    NULLIF(TRIM(tracking_token), ''),
+    '[afp]'
+  ) AS afp
+
+FROM
+  ${self()}
+
+WHERE event_type = 'operator_click'
+  AND session_id IS NOT NULL
+  AND date >= scan_start
+
+  AND (
+    LOWER(TRIM(operator)) = 'thunderpick'
+
+    OR STARTS_WITH(
+      COALESCE(tracking_token, ''),
+      'hs-vt-'
+    )
+  );
+
+
+-- ============================================================
+-- 5. EXACT AFP-BASED SESSION ATTRIBUTION
+-- ============================================================
+
+CREATE TEMP TABLE exact_afp AS
+
+SELECT
+  s.source_key,
+
+  COUNT(DISTINCT c.sid) AS session_options,
+  COUNT(DISTINCT c.uid) AS uid_options,
+
+  ARRAY_AGG(
+    IF(
+      c.sid IS NOT NULL
+      AND c.uid IS NOT NULL,
+
+      STRUCT(
+        c.sid AS sid,
+        c.uid AS uid,
+        c.click_ts AS click_ts
+      ),
+
+      NULL
+    )
+
+    IGNORE NULLS
+    ORDER BY c.click_ts DESC
+    LIMIT 1
+  )[SAFE_OFFSET(0)] AS matched
+
+FROM source_conversions s
+
+LEFT JOIN click_evidence c
+  ON s.afp IS NOT NULL
+  AND c.afp = s.afp
+
+  AND c.click_ts BETWEEN
+    TIMESTAMP_SUB(
+      s.event_ts,
+      INTERVAL 7 DAY
+    )
+    AND s.event_ts
+
+GROUP BY s.source_key;
+
+
+-- ============================================================
+-- 6. BACKEND SESSION IDENTITY
+-- ============================================================
+
+CREATE TEMP TABLE raw_identity AS
+
+SELECT
+  s.source_key,
+
+  COUNT(DISTINCT IF(
+    r.hotspawn_user_pseudo_id IS NOT NULL
+    AND r.hotspawn_session_id IS NOT NULL,
+
+    CONCAT(
+      r.hotspawn_user_pseudo_id,
+      '-',
+      CAST(r.hotspawn_session_id AS STRING)
+    ),
+
+    NULL
+  )) AS session_options,
+
+  ARRAY_AGG(
+    IF(
+      r.hotspawn_user_pseudo_id IS NOT NULL
+      AND r.hotspawn_session_id IS NOT NULL,
+
+      STRUCT(
+        r.hotspawn_user_pseudo_id AS uid,
+
+        CONCAT(
+          r.hotspawn_user_pseudo_id,
+          '-',
+          CAST(r.hotspawn_session_id AS STRING)
+        ) AS sid
+      ),
+
+      NULL
+    )
+
+    IGNORE NULLS
+    ORDER BY r.received_at DESC
+    LIMIT 1
+  )[SAFE_OFFSET(0)] AS matched
+
+FROM source_conversions s
+
+LEFT JOIN
+  ${ref("thunderpick_postbacks_raw")} r
+
+  ON r.thunderpick_user_id = s.operator_uid
+  AND LOWER(TRIM(r.event_type)) = s.event_type
+
+  AND r.received_at BETWEEN
+    TIMESTAMP_SUB(
+      s.event_ts,
+      INTERVAL 5 MINUTE
+    )
+    AND TIMESTAMP_ADD(
+      s.event_ts,
+      INTERVAL 5 MINUTE
+    )
+
+GROUP BY s.source_key;
+
+
+-- ============================================================
+-- 7. PREVIOUS NON-TEMPORAL USER IDENTITY
+-- ============================================================
+
+CREATE TEMP TABLE known_identity AS
+
+SELECT
+  operator_user_id AS operator_uid,
+
+  COUNT(DISTINCT session_id) AS session_options,
+
+  ARRAY_AGG(
+    STRUCT(
+      user_pseudo_id AS uid,
+      session_id AS sid
+    )
+
+    ORDER BY event_timestamp DESC
+    LIMIT 1
+  )[SAFE_OFFSET(0)] AS matched
+
+FROM
+  ${self()}
+
+WHERE LOWER(TRIM(operator)) = 'thunderpick'
+
+  AND event_type IN (
+    'registration',
+    'ftd'
+  )
+
+  AND operator_user_id IS NOT NULL
+  AND session_id IS NOT NULL
+  AND user_pseudo_id IS NOT NULL
+
+  AND COALESCE(is_time_inferred, 0) = 0
+
+GROUP BY operator_user_id;
+
+
+-- ============================================================
+-- 8. CONSERVATIVE MISSING-AFP TIME RECONCILIATION
+-- One eligible session within 2 hours.
+-- Closest click within 15 minutes.
+-- ============================================================
+
+CREATE TEMP TABLE temporal_sessions AS
+
+SELECT
+  s.source_key,
+  c.sid,
+  c.uid,
+
+  MAX(c.click_ts) AS click_ts
+
+FROM source_conversions s
+
+JOIN click_evidence c
+  ON s.afp IS NULL
+  AND c.afp IS NULL
+
+  AND c.click_ts BETWEEN
+    TIMESTAMP_SUB(
+      s.event_ts,
+      INTERVAL 2 HOUR
+    )
+    AND s.event_ts
+
+WHERE NOT EXISTS (
+  SELECT 1
+
+  FROM
+    ${self()} p
+
+  WHERE p.session_id = c.sid
+    AND LOWER(TRIM(p.operator)) = 'thunderpick'
+
+    AND p.event_type IN (
+      'registration',
+      'ftd'
+    )
+
+    AND p.operator_user_id IS NOT NULL
+    AND p.operator_user_id != s.operator_uid
+)
+
+GROUP BY
+  s.source_key,
+  c.sid,
+  c.uid;
+
+
+CREATE TEMP TABLE temporal_matches AS
+
+SELECT
+  source_key,
+
+  COUNT(DISTINCT sid) AS session_options,
+
+  ARRAY_AGG(
+    STRUCT(
+      uid,
+      sid,
+      click_ts
+    )
+
+    ORDER BY click_ts DESC
+    LIMIT 1
+  )[SAFE_OFFSET(0)] AS closest
+
+FROM temporal_sessions
+GROUP BY source_key;
+
+
+-- ============================================================
+-- 9. RESOLVE SOURCE CONVERSIONS
+-- ============================================================
+
+CREATE TEMP TABLE conversions_resolved AS
+
+WITH decisions AS (
+  SELECT
+    s.*,
+
+    CASE
+      WHEN r.session_options = 1
+        THEN 'BACKEND_SESSION_VERIFIED'
+
+      WHEN a.session_options = 1
+        AND a.uid_options = 1
+        THEN 'AFP_CLICK_VERIFIED'
+
+      WHEN k.session_options = 1
+        THEN 'SAME_OPERATOR_USER_HISTORY'
+
+      WHEN s.afp IS NULL
+        AND tm.session_options = 1
+
+        AND tm.closest.click_ts BETWEEN
+          TIMESTAMP_SUB(
+            s.event_ts,
+            INTERVAL 15 MINUTE
+          )
+          AND s.event_ts
+
+        AND NOT EXISTS (
+          SELECT 1
+          FROM source_conversions other
+
+          WHERE other.source_key != s.source_key
+            AND other.operator_uid IS NOT NULL
+            AND other.operator_uid != s.operator_uid
+
+            AND other.event_ts BETWEEN
+              tm.closest.click_ts
+
+              AND TIMESTAMP_ADD(
+                tm.closest.click_ts,
+                INTERVAL 15 MINUTE
+              )
+        )
+
+        THEN 'INFERRED_UNIQUE_CLOSEST_CLICK_15M'
+
+      ELSE 'UNATTRIBUTED_NO_VERIFIED_SESSION'
+    END AS attribution_method,
+
+    r.matched AS raw_match,
+    a.matched AS afp_match,
+    k.matched AS known_match,
+    tm.closest AS time_match
+
+  FROM source_conversions s
+
+  LEFT JOIN raw_identity r
+    USING (source_key)
+
+  LEFT JOIN exact_afp a
+    USING (source_key)
+
+  LEFT JOIN known_identity k
+    ON k.operator_uid = s.operator_uid
+
+  LEFT JOIN temporal_matches tm
+    USING (source_key)
+),
+
+resolved AS (
+  SELECT
+    *,
+
+    CASE attribution_method
+      WHEN 'BACKEND_SESSION_VERIFIED'
+        THEN raw_match.sid
+
+      WHEN 'AFP_CLICK_VERIFIED'
+        THEN afp_match.sid
+
+      WHEN 'SAME_OPERATOR_USER_HISTORY'
+        THEN known_match.sid
+
+      WHEN 'INFERRED_UNIQUE_CLOSEST_CLICK_15M'
+        THEN time_match.sid
+    END AS resolved_sid,
+
+    CASE attribution_method
+      WHEN 'BACKEND_SESSION_VERIFIED'
+        THEN raw_match.uid
+
+      WHEN 'AFP_CLICK_VERIFIED'
+        THEN afp_match.uid
+
+      WHEN 'SAME_OPERATOR_USER_HISTORY'
+        THEN known_match.uid
+
+      WHEN 'INFERRED_UNIQUE_CLOSEST_CLICK_15M'
+        THEN time_match.uid
+    END AS resolved_uid
+
+  FROM decisions
+)
+
+SELECT
+  r.*,
+
+  (
+    SELECT MIN(c.click_ts)
+    FROM click_evidence c
+
+    WHERE c.sid = r.resolved_sid
+      AND c.click_ts BETWEEN
+        TIMESTAMP_SUB(
+          r.event_ts,
+          INTERVAL 7 DAY
+        )
+        AND r.event_ts
+  ) AS matched_click_ts,
+
+  (
+    SELECT MIN(g.event_ts)
+    FROM ga4_stages g
+
+    WHERE g.event_type = 'lander_visit'
+      AND g.sid = r.resolved_sid
+      AND g.event_ts <= r.event_ts
+  ) AS observed_lander_ts
+
+FROM resolved r;
+
+
+-- ============================================================
+-- 10. PREPARE CONVERSIONS AND RECENT GA4 STAGES
+-- ============================================================
+
+CREATE TEMP TABLE incoming AS
+
+WITH stage_rows AS (
+  SELECT
+    DATE(
+      event_ts,
+      'Europe/Bratislava'
+    ) AS date,
+
+    event_ts AS event_timestamp,
+    event_type,
+    uid,
+    sid,
+    afp
+
+  FROM ga4_stages
+
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY
+      event_type,
+      sid,
+      COALESCE(afp, '')
+
+    ORDER BY event_ts
+  ) = 1
+)
+
+SELECT
+  date,
+  event_ts AS event_timestamp,
+  event_type,
+
+  'Thunderpick' AS operator,
+  operator_uid AS operator_user_id,
+  afp AS tracking_token,
+
+  resolved_uid AS user_pseudo_id,
+  resolved_sid AS session_id,
+
+  REGEXP_EXTRACT(
+    resolved_sid,
+    r'-([0-9]+)$'
+  ) AS ga_session_id,
+
+  IF(
+    event_type = 'registration',
+    '1',
+    '0'
+  ) AS operator_registration,
+
+  IF(
+    event_type = 'ftd',
+    '1',
+    '0'
+  ) AS ftd_confirmed,
+
+  IF(
+    event_type = 'ftd',
+
+    SAFE_CAST(
+      NULLIF(
+        REGEXP_REPLACE(
+          transaction_sum_raw,
+          r'[^0-9.\-]',
+          ''
+        ),
+        ''
+      ) AS FLOAT64
+    ),
+
+    NULL
+  ) AS transaction_amount,
+
+  IF(
+    matched_click_ts IS NOT NULL,
+    1,
+    0
+  ) AS session_has_operator_click,
+
+  IF(
+    matched_click_ts IS NOT NULL
+    OR observed_lander_ts IS NOT NULL,
+    1,
+    0
+  ) AS session_has_operator_lander_visit,
+
+  IF(
+    event_type = 'registration',
+    1,
+    0
+  ) AS session_has_operator_registration,
+
+  IF(
+    event_type = 'ftd',
+    1,
+    0
+  ) AS session_has_ftd,
+
+  matched_click_ts
+    AS first_operator_click_timestamp,
+
+  observed_lander_ts
+    AS first_operator_lander_timestamp,
+
+  IF(
+    event_type = 'registration',
+    event_ts,
+    NULL
+  ) AS first_operator_registration_timestamp,
+
+  IF(
+    event_type = 'ftd',
+    event_ts,
+    NULL
+  ) AS first_ftd_timestamp,
+
+  IF(
+    attribution_method =
+      'INFERRED_UNIQUE_CLOSEST_CLICK_15M',
+
+    1,
+    0
+  ) AS is_time_inferred,
+
+  attribution_method AS reconciliation_status,
+
+  CASE
+    WHEN observed_lander_ts IS NOT NULL
+      THEN 'OBSERVED_LANDER_STAGE'
+
+    WHEN matched_click_ts IS NOT NULL
+      AND attribution_method =
+        'INFERRED_UNIQUE_CLOSEST_CLICK_15M'
+
+      THEN 'INFERRED_LANDER_FROM_TIME_MATCHED_CLICK'
+
+    WHEN matched_click_ts IS NOT NULL
+      THEN 'INFERRED_LANDER_FROM_MATCHED_CLICK'
+
+    ELSE 'NO_LANDER_EVIDENCE'
+  END AS lander_evidence_level
+
+FROM conversions_resolved
+
+UNION ALL
+
+SELECT
+  date,
+  event_timestamp,
+  event_type,
+
+  'Thunderpick',
+
+  CAST(NULL AS STRING),
+
+  afp,
+  uid,
+  sid,
+
+  REGEXP_EXTRACT(
+    sid,
+    r'-([0-9]+)$'
+  ),
+
+  '0',
+  '0',
+
+  CAST(NULL AS FLOAT64),
+
+  IF(
+    event_type = 'operator_click',
+    1,
+    0
+  ),
+
+  IF(
+    event_type = 'lander_visit',
+    1,
+    0
+  ),
+
+  0,
+  0,
+
+  IF(
+    event_type = 'operator_click',
+    event_timestamp,
+    NULL
+  ),
+
+  IF(
+    event_type = 'lander_visit',
+    event_timestamp,
+    NULL
+  ),
+
+  CAST(NULL AS TIMESTAMP),
+  CAST(NULL AS TIMESTAMP),
+
+  0,
+
+  'GA4_OBSERVED_STAGE',
+
+  IF(
+    event_type = 'lander_visit',
+    'OBSERVED_LANDER_STAGE',
+    'NOT_APPLICABLE'
+  )
+
+FROM stage_rows;
+
+
+-- ============================================================
+-- 11. PRE-MERGE SAFETY CHECKS
+-- ============================================================
+
+ASSERT (
+  SELECT
+    COUNT(*) = COUNT(DISTINCT source_key)
+
+  FROM source_conversions
+) AS 'STOP: Duplicate source conversion keys';
+
+
+ASSERT (
+  SELECT COUNT(*) = 0
+
+  FROM (
+    SELECT
+      t.event_type,
+      t.event_timestamp,
+      t.session_id,
+      t.operator_user_id,
+      t.tracking_token,
+
+      COUNT(*) AS source_matches
+
+    FROM
+      ${self()} t
+
+    JOIN incoming s
+      ON t.event_type = s.event_type
+
+      AND LOWER(TRIM(t.operator)) = 'thunderpick'
+      AND t.date >= scan_start
+
+      AND (
+        (
+          s.event_type IN (
+            'registration',
+            'ftd'
+          )
+
+          AND (
+            (
+              s.operator_user_id IS NOT NULL
+              AND t.operator_user_id = s.operator_user_id
+
+              AND t.event_timestamp BETWEEN
+                TIMESTAMP_SUB(
+                  s.event_timestamp,
+                  INTERVAL 5 MINUTE
+                )
+                AND TIMESTAMP_ADD(
+                  s.event_timestamp,
+                  INTERVAL 5 MINUTE
+                )
+            )
+
+            OR (
+              s.operator_user_id IS NULL
+              AND t.operator_user_id IS NULL
+              AND t.event_timestamp = s.event_timestamp
+            )
+          )
+        )
+
+        OR (
+          s.event_type IN (
+            'operator_click',
+            'lander_visit'
+          )
+
+          AND t.session_id = s.session_id
+
+          AND t.tracking_token
+            IS NOT DISTINCT FROM s.tracking_token
+        )
+      )
+
+    GROUP BY 1, 2, 3, 4, 5
+
+    HAVING COUNT(*) > 1
+  )
+) AS 'STOP: Ambiguous incoming-to-production match';
+
+
+ASSERT (
+  SELECT COUNT(*) = 0
+
+  FROM
+    ${self()} t
+
+  JOIN incoming s
+    ON t.event_type = s.event_type
+
+    AND s.event_type IN (
+      'registration',
+      'ftd'
+    )
+
+    AND LOWER(TRIM(t.operator)) = 'thunderpick'
+    AND t.date >= scan_start
+
+    AND t.operator_user_id = s.operator_user_id
+
+    AND t.event_timestamp BETWEEN
+      TIMESTAMP_SUB(
+        s.event_timestamp,
+        INTERVAL 5 MINUTE
+      )
+      AND TIMESTAMP_ADD(
+        s.event_timestamp,
+        INTERVAL 5 MINUTE
+      )
+
+  WHERE t.session_id IS NOT NULL
+    AND s.session_id IS NOT NULL
+    AND t.session_id != s.session_id
+) AS 'STOP: Conflicting session identity';
+
+
+-- ============================================================
+-- 12. ATOMIC PRODUCTION MERGE
+-- ============================================================
+
+BEGIN TRANSACTION;
+
+MERGE
+  ${self()} t
+
+USING incoming s
+
+ON t.event_type = s.event_type
+
+  AND LOWER(TRIM(t.operator)) = 'thunderpick'
+  AND t.date >= scan_start
+
+  AND (
+    (
+      s.event_type IN (
+        'registration',
+        'ftd'
+      )
+
+      AND (
+        (
+          s.operator_user_id IS NOT NULL
+          AND t.operator_user_id = s.operator_user_id
+
+          AND t.event_timestamp BETWEEN
+            TIMESTAMP_SUB(
+              s.event_timestamp,
+              INTERVAL 5 MINUTE
+            )
+            AND TIMESTAMP_ADD(
+              s.event_timestamp,
+              INTERVAL 5 MINUTE
+            )
+        )
+
+        OR (
+          s.operator_user_id IS NULL
+          AND t.operator_user_id IS NULL
+          AND t.event_timestamp = s.event_timestamp
+        )
+      )
+    )
+
+    OR (
+      s.event_type IN (
+        'operator_click',
+        'lander_visit'
+      )
+
+      AND t.session_id = s.session_id
+
+      AND t.tracking_token
+        IS NOT DISTINCT FROM s.tracking_token
+    )
+  )
+
+WHEN MATCHED THEN UPDATE SET
+
+  user_pseudo_id = COALESCE(
+    t.user_pseudo_id,
+    s.user_pseudo_id
+  ),
+
+  session_id = COALESCE(
+    t.session_id,
+    s.session_id
+  ),
+
+  ga_session_id = COALESCE(
+    t.ga_session_id,
+    s.ga_session_id
+  ),
+
+  tracking_token = IF(
+    NULLIF(
+      NULLIF(TRIM(t.tracking_token), ''),
+      '[afp]'
+    ) IS NULL,
+
+    COALESCE(
+      s.tracking_token,
+      t.tracking_token
+    ),
+
+    t.tracking_token
+  ),
+
+  operator_registration = COALESCE(
+    t.operator_registration,
+    s.operator_registration
+  ),
+
+  ftd_confirmed = COALESCE(
+    t.ftd_confirmed,
+    s.ftd_confirmed
+  ),
+
+  transaction_amount = COALESCE(
+    t.transaction_amount,
+    s.transaction_amount
+  ),
+
+  session_has_operator_click = GREATEST(
+    COALESCE(t.session_has_operator_click, 0),
+    s.session_has_operator_click
+  ),
+
+  session_has_operator_lander_visit = GREATEST(
+    COALESCE(t.session_has_operator_lander_visit, 0),
+    s.session_has_operator_lander_visit
+  ),
+
+  session_has_operator_registration = GREATEST(
+    COALESCE(t.session_has_operator_registration, 0),
+    s.session_has_operator_registration
+  ),
+
+  session_has_ftd = GREATEST(
+    COALESCE(t.session_has_ftd, 0),
+    s.session_has_ftd
+  ),
+
+  first_operator_click_timestamp = COALESCE(
+    t.first_operator_click_timestamp,
+    s.first_operator_click_timestamp
+  ),
+
+  first_operator_lander_timestamp = COALESCE(
+    t.first_operator_lander_timestamp,
+    s.first_operator_lander_timestamp
+  ),
+
+  first_operator_registration_timestamp = COALESCE(
+    t.first_operator_registration_timestamp,
+    s.first_operator_registration_timestamp
+  ),
+
+  first_ftd_timestamp = COALESCE(
+    t.first_ftd_timestamp,
+    s.first_ftd_timestamp
+  ),
+
+  is_time_inferred = CASE
+    WHEN t.session_id IS NOT NULL
+      THEN COALESCE(
+        t.is_time_inferred,
+        s.is_time_inferred
+      )
+
+    WHEN s.session_id IS NOT NULL
+      THEN s.is_time_inferred
+
+    ELSE COALESCE(
+      t.is_time_inferred,
+      s.is_time_inferred
+    )
+  END,
+
+  reconciliation_status = CASE
+    WHEN t.session_id IS NULL
+      AND s.session_id IS NOT NULL
+
+      THEN s.reconciliation_status
+
+    ELSE COALESCE(
+      t.reconciliation_status,
+      s.reconciliation_status
+    )
+  END,
+
+  lander_evidence_level = CASE
+    WHEN s.lander_evidence_level =
+      'OBSERVED_LANDER_STAGE'
+
+      THEN s.lander_evidence_level
+
+    WHEN t.lander_evidence_level IS NULL
+      OR t.lander_evidence_level =
+        'NO_LANDER_EVIDENCE'
+
+      THEN s.lander_evidence_level
+
+    ELSE t.lander_evidence_level
+  END
+
+WHEN NOT MATCHED THEN INSERT (
+  date,
+  event_timestamp,
+  event_type,
+  operator,
+  operator_user_id,
+  tracking_token,
+
+  user_pseudo_id,
+  session_id,
+  ga_session_id,
+
+  operator_registration,
+  ftd_confirmed,
+  transaction_amount,
+
+  session_has_operator_click,
+  session_has_operator_lander_visit,
+  session_has_operator_registration,
+  session_has_ftd,
+
+  first_operator_click_timestamp,
+  first_operator_lander_timestamp,
+  first_operator_registration_timestamp,
+  first_ftd_timestamp,
+
+  is_time_inferred,
+  reconciliation_status,
+  lander_evidence_level
+)
+
+VALUES (
+  s.date,
+  s.event_timestamp,
+  s.event_type,
+  s.operator,
+  s.operator_user_id,
+  s.tracking_token,
+
+  s.user_pseudo_id,
+  s.session_id,
+  s.ga_session_id,
+
+  s.operator_registration,
+  s.ftd_confirmed,
+  s.transaction_amount,
+
+  s.session_has_operator_click,
+  s.session_has_operator_lander_visit,
+  s.session_has_operator_registration,
+  s.session_has_ftd,
+
+  s.first_operator_click_timestamp,
+  s.first_operator_lander_timestamp,
+  s.first_operator_registration_timestamp,
+  s.first_ftd_timestamp,
+
+  s.is_time_inferred,
+  s.reconciliation_status,
+  s.lander_evidence_level
+);
+
+
+-- ============================================================
+-- 13. CHECK SOURCE COVERAGE BEFORE COMMIT
+-- ============================================================
+
+ASSERT (
+  SELECT COUNT(*) = 0
+
+  FROM source_conversions s
+
+  WHERE NOT EXISTS (
+    SELECT 1
+
+    FROM
+      ${self()} p
+
+    WHERE LOWER(TRIM(p.operator)) = 'thunderpick'
+      AND p.event_type = s.event_type
+
+      AND (
+        (
+          s.operator_uid IS NOT NULL
+          AND p.operator_user_id = s.operator_uid
+
+          AND p.event_timestamp BETWEEN
+            TIMESTAMP_SUB(
+              s.event_ts,
+              INTERVAL 5 MINUTE
+            )
+            AND TIMESTAMP_ADD(
+              s.event_ts,
+              INTERVAL 5 MINUTE
+            )
+        )
+
+        OR (
+          s.operator_uid IS NULL
+          AND p.operator_user_id IS NULL
+          AND p.event_timestamp = s.event_ts
+        )
+      )
+  )
+) AS 'STOP: Source conversions missing from production';
+
+
+-- ============================================================
+-- 14. PROTECT HISTORICAL SESSION RECONCILIATION
+-- ============================================================
+
+ASSERT (
+  SELECT
+    COUNTIF(
+      event_type = 'registration'
+    ) >= (
+      SELECT registration_count
+      FROM baseline
+    )
+
+    AND
+
+    COUNTIF(
+      event_type = 'registration'
+      AND session_id IS NOT NULL
+    ) >= (
+      SELECT linked_registrations
+      FROM baseline
+    )
+
+    AND
+
+    COUNTIF(
+      event_type = 'registration'
+      AND is_time_inferred = 1
+    ) >= (
+      SELECT inferred_registrations
+      FROM baseline
+    )
+
+    AND
+
+    COUNTIF(
+      event_type = 'ftd'
+    ) >= (
+      SELECT ftd_count
+      FROM baseline
+    )
+
+  FROM
+    ${self()}
+
+  WHERE LOWER(TRIM(operator)) = 'thunderpick'
+) AS 'STOP: Historical reconciliation regressed';
+
+
+COMMIT TRANSACTION;
+
+
+-- ============================================================
+-- 15. FINAL SOURCE VS PRODUCTION VALIDATION
+-- ONE RESULTS TABLE
+-- ============================================================
+
+WITH source_all AS (
+  SELECT
+    DATE(
+      received_at,
+      'Europe/Bratislava'
+    ) AS date,
+
+    received_at AS event_ts,
+
+    LOWER(TRIM(event_type)) AS event_type,
+
+    NULLIF(
+      TRIM(thunderpick_user_id),
+      ''
+    ) AS operator_uid,
+
+    NULLIF(
+      NULLIF(TRIM(afp), ''),
+      '[afp]'
+    ) AS afp
+
+  FROM
+    ${ref("thunderpick_postbacks_deduplicated")}
+
+  WHERE LOWER(TRIM(event_type)) IN (
+    'registration',
+    'ftd'
+  )
+),
+
+production_all AS (
+  SELECT
+    date,
+    event_timestamp,
+    event_type,
+    operator_user_id,
+    tracking_token,
+    session_id,
+    user_pseudo_id,
+    ga_session_id,
+    is_time_inferred,
+
+    session_has_operator_click,
+    session_has_operator_lander_visit
+
+  FROM
+    ${self()}
+
+  WHERE LOWER(TRIM(operator)) = 'thunderpick'
+    AND event_type IN (
+      'registration',
+      'ftd'
+    )
+),
+
+source_checked AS (
+  SELECT
+    s.*,
+
+    EXISTS (
+      SELECT 1
+      FROM production_all p
+
+      WHERE p.event_type = s.event_type
+
+        AND (
+          (
+            s.operator_uid IS NOT NULL
+            AND p.operator_user_id = s.operator_uid
+
+            AND p.event_timestamp BETWEEN
+              TIMESTAMP_SUB(
+                s.event_ts,
+                INTERVAL 5 MINUTE
+              )
+              AND TIMESTAMP_ADD(
+                s.event_ts,
+                INTERVAL 5 MINUTE
+              )
+          )
+
+          OR (
+            s.operator_uid IS NULL
+            AND p.operator_user_id IS NULL
+            AND p.event_timestamp = s.event_ts
+          )
+        )
+    ) AS found_in_production
+
+  FROM source_all s
+),
+
+source_scopes AS (
+  SELECT
+    'ALL_HISTORY' AS scope,
+    s.*
+  FROM source_checked s
+
+  UNION ALL
+
+  SELECT
+    'CATCHUP_WINDOW',
+    s.*
+  FROM source_checked s
+  WHERE date BETWEEN refresh_start AND current_day
+
+  UNION ALL
+
+  SELECT
+    CAST(date AS STRING),
+    s.*
+  FROM source_checked s
+  WHERE date BETWEEN refresh_start AND current_day
+),
+
+production_scopes AS (
+  SELECT
+    'ALL_HISTORY' AS scope,
+    p.*
+  FROM production_all p
+
+  UNION ALL
+
+  SELECT
+    'CATCHUP_WINDOW',
+    p.*
+  FROM production_all p
+  WHERE date BETWEEN refresh_start AND current_day
+
+  UNION ALL
+
+  SELECT
+    CAST(date AS STRING),
+    p.*
+  FROM production_all p
+  WHERE date BETWEEN refresh_start AND current_day
+),
+
+source_stats AS (
+  SELECT
+    scope,
+    event_type,
+
+    COUNT(*) AS source_postbacks,
+
+    COUNTIF(afp IS NOT NULL)
+      AS source_with_afp,
+
+    COUNTIF(NOT found_in_production)
+      AS missing_from_production,
+
+    MAX(event_ts) AS latest_source_postback
+
+  FROM source_scopes
+  GROUP BY 1, 2
+),
+
+production_stats AS (
+  SELECT
+    scope,
+    event_type,
+
+    COUNT(*) AS production_rows,
+
+    COUNTIF(session_id IS NOT NULL)
+      AS with_session_id,
+
+    COUNTIF(session_id IS NULL)
+      AS missing_session_id,
+
+    COUNTIF(
+      session_id IS NOT NULL
+      AND user_pseudo_id IS NOT NULL
+      AND ga_session_id IS NOT NULL
+      AND session_id = CONCAT(
+        user_pseudo_id,
+        '-',
+        ga_session_id
+      )
+    ) AS valid_session_format,
+
+    COUNTIF(is_time_inferred = 1)
+      AS time_inferred,
+
+    COUNTIF(
+      session_id IS NOT NULL
+      AND COALESCE(is_time_inferred, 0) = 0
+    ) AS non_time_inferred_sessions,
+
+    COUNTIF(session_has_operator_click = 1)
+      AS positive_click_flag,
+
+    COUNTIF(
+      session_has_operator_lander_visit = 1
+    ) AS positive_effective_lander_flag,
+
+    COUNTIF(
+      NULLIF(
+        NULLIF(TRIM(tracking_token), ''),
+        '[afp]'
+      ) IS NOT NULL
+    ) AS production_with_afp,
+
+    COUNT(*) - COUNT(DISTINCT
+      TO_JSON_STRING(STRUCT(
+        event_type,
+        operator_user_id,
+        event_timestamp
+      ))
+    ) AS duplicate_conversion_keys,
+
+    MAX(event_timestamp)
+      AS latest_production_event
+
+  FROM production_scopes
+  GROUP BY 1, 2
+)
+
+SELECT
+  COALESCE(s.scope, p.scope)
+    AS scope,
+
+  COALESCE(s.event_type, p.event_type)
+    AS event_type,
+
+  COALESCE(s.source_postbacks, 0)
+    AS source_postbacks,
+
+  COALESCE(p.production_rows, 0)
+    AS production_rows,
+
+  COALESCE(s.missing_from_production, 0)
+    AS missing_from_production,
+
+  COALESCE(s.source_with_afp, 0)
+    AS source_with_afp,
+
+  COALESCE(p.production_with_afp, 0)
+    AS production_with_afp,
+
+  COALESCE(p.with_session_id, 0)
+    AS with_session_id,
+
+  COALESCE(p.non_time_inferred_sessions, 0)
+    AS non_time_inferred_sessions,
+
+  COALESCE(p.time_inferred, 0)
+    AS time_inferred,
+
+  COALESCE(p.missing_session_id, 0)
+    AS missing_session_id,
+
+  COALESCE(p.valid_session_format, 0)
+    AS valid_session_format,
+
+  COALESCE(p.positive_click_flag, 0)
+    AS positive_click_flag,
+
+  COALESCE(p.positive_effective_lander_flag, 0)
+    AS positive_effective_lander_flag,
+
+  COALESCE(p.duplicate_conversion_keys, 0)
+    AS duplicate_conversion_keys,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      p.with_session_id,
+      p.production_rows
+    ),
+    1
+  ) AS session_coverage_pct,
+
+  s.latest_source_postback,
+  p.latest_production_event,
+
+  CASE
+    WHEN COALESCE(
+      s.missing_from_production,
+      0
+    ) > 0
+      THEN 'CHECK_MISSING_POSTBACKS'
+
+    WHEN COALESCE(
+      p.duplicate_conversion_keys,
+      0
+    ) > 0
+      THEN 'CHECK_DUPLICATES'
+
+    WHEN COALESCE(
+      p.valid_session_format,
+      0
+    ) != COALESCE(
+      p.with_session_id,
+      0
+    )
+      THEN 'CHECK_SESSION_FORMAT'
+
+    ELSE 'PASS_CORE_CHECKS'
+  END AS validation_status
+
+FROM source_stats s
+
+FULL OUTER JOIN production_stats p
+  ON s.scope = p.scope
+  AND s.event_type = p.event_type
+
+ORDER BY
+  CASE
+    WHEN COALESCE(s.scope, p.scope) = 'ALL_HISTORY'
+      THEN 0
+
+    WHEN COALESCE(s.scope, p.scope) = 'CATCHUP_WINDOW'
+      THEN 1
+
+    ELSE 2
+  END,
+
+  scope DESC,
+  event_type;
