@@ -1,0 +1,38 @@
+config {
+  type: "view",
+  database: "esport-rr",
+  schema: "affiliate_reporting",
+  name: "rankrush_operator_conversion_events",
+  description: "RankRush rows of hotspawn-440312.affiliate_reporting.operator_conversion_events. A row is RankRush when tracking_token starts with 'rr-' (afp set by the RankRush click ID tag) or operator_user_id is a Thunderpick player whose Cellxpert postbacks carry tracking_code = 'main_rankrush'. Same columns as the source. ClickUp 1amdve2fqmu / TICKET-016, 2 Dec 2026."
+}
+
+WITH rankrush_players AS (
+  SELECT DISTINCT
+    CAST(thunderpick_user_id AS STRING) AS thunderpick_user_id
+
+  FROM
+    ${ref("thunderpick_postbacks_deduplicated")}
+
+  WHERE
+    tracking_code = 'main_rankrush'
+    AND thunderpick_user_id IS NOT NULL
+)
+
+SELECT
+  e.*
+
+FROM
+  ${ref("operator_conversion_events")} AS e
+
+WHERE
+  STARTS_WITH(
+    COALESCE(e.tracking_token, ''),
+    'rr-'
+  )
+
+  OR CAST(e.operator_user_id AS STRING) IN (
+    SELECT
+      thunderpick_user_id
+    FROM
+      rankrush_players
+  )

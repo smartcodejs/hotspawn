@@ -47,7 +47,7 @@ WITH valid_postbacks AS (
     transaction_sum_raw
 
   FROM
-    `hotspawn-440312.affiliate_reporting.thunderpick_postbacks_deduplicated`
+    ${ref("thunderpick_postbacks_deduplicated")}
 
   WHERE
     afp IS NOT NULL

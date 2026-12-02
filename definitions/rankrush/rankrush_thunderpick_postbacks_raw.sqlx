@@ -1,0 +1,21 @@
+config {
+  type: "view",
+  database: "esport-rr",
+  schema: "affiliate_reporting",
+  name: "rankrush_thunderpick_postbacks_raw",
+  description: "RankRush rows of hotspawn-440312.affiliate_reporting.thunderpick_postbacks_raw (Thunderpick / Cellxpert postbacks, affiliate 37047). A row is RankRush when tracking_code = 'main_rankrush' (utm_campaign set by the RankRush click ID tag) or afp starts with 'rr-'. Same columns as the source. ClickUp 1amdve2fqmu / TICKET-016, 2 Dec 2026."
+}
+
+SELECT
+  *
+
+FROM
+  ${ref("thunderpick_postbacks_raw")}
+
+WHERE
+  tracking_code = 'main_rankrush'
+
+  OR STARTS_WITH(
+    COALESCE(afp, ''),
+    'rr-'
+  )

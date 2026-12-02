@@ -1,0 +1,27 @@
+config {
+  type: "view",
+  schema: "affiliate_reporting",
+  name: "thunderpick_postbacks_deduplicated",
+  description: "Thunderpick (Cellxpert) postbacks, one row per event_id: latest received_at wins. All brands on affiliate 37047. Moved into Dataform 2 Dec 2026 (TICKET-016); same SQL as the previous manually created view.",
+
+  assertions: {
+    uniqueKey: ["event_id"]
+  }
+}
+
+SELECT
+  * EXCEPT(row_number)
+
+FROM (
+  SELECT
+    *,
+    ROW_NUMBER() OVER (
+      PARTITION BY event_id
+      ORDER BY received_at DESC
+    ) AS row_number
+
+  FROM
+    ${ref("thunderpick_postbacks_raw")}
+)
+
+WHERE row_number = 1
